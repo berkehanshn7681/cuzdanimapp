@@ -1,0 +1,6 @@
+{
+  "name": "Cüzdanım — Kişisel Finans Takip",
+  "description": "Türkçe, mobil öncelikli kişisel finans, harcama, yapay zeka fiş tarama ve birikim takip uygulaması.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": []
+}

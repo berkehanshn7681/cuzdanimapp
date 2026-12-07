@@ -1,0 +1,600 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Global Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // Allowlist strictly enforced server-side in Firestore Security Rules
+    function isAllowlistedUser() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() in [
+          'parlarekin32@gmail.com',
+          'berkehansahan1@gmail.com'
+        ];
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidIsoDate(val) {
+      return val is string && val.size() == 10 && val.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    function isValidMonthKey(val) {
+      return val is string && val.size() == 7 && val.matches('^\\d{4}-\\d{2}$');
+    }
+
+    function isValidHexColor(val) {
+      return val is string && val.size() >= 7 && val.size() <= 16 && val.matches('^#[0-9a-fA-F]{6}$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // --- Entity Validation Functions ---
+    function isValidSettings(data) {
+      return data.keys().hasAll([
+          'balanceStartDay',
+          'useCustomPeriodForMonthlyViews',
+          'hasSeenCustomPeriodNotice',
+          'updatedByUid',
+          'updatedByName',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'balanceStartDay',
+          'useCustomPeriodForMonthlyViews',
+          'hasSeenCustomPeriodNotice',
+          'updatedByUid',
+          'updatedByName',
+          'updatedAt'
+        ])
+        && data.balanceStartDay is int
+        && data.balanceStartDay >= 1
+        && data.balanceStartDay <= 28
+        && data.useCustomPeriodForMonthlyViews is bool
+        && data.hasSeenCustomPeriodNotice is bool
+        && data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128
+        && data.updatedByName is string && data.updatedByName.size() >= 1 && data.updatedByName.size() <= 80
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCategoryIcon(icon) {
+      return icon is string && icon.size() <= 32 && icon in [
+        'Utensils',
+        'ShoppingBasket',
+        'Coffee',
+        'Dumbbell',
+        'Car',
+        'Sparkles',
+        'Shirt',
+        'HeartPulse',
+        'Home',
+        'GraduationCap',
+        'Laptop',
+        'Package',
+        'Plane',
+        'Gift',
+        'Music',
+        'PawPrint'
+      ];
+    }
+
+    function isValidCategory(data, categoryId) {
+      return data.keys().hasAll(['id', 'name', 'color', 'icon', 'isDefault', 'createdByUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'name', 'color', 'icon', 'isDefault', 'createdByUid', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && data.id == categoryId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 60
+        && isValidHexColor(data.color)
+        && isValidCategoryIcon(data.icon)
+        && data.isDefault is bool
+        && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidExpense(data, expenseId) {
+      return data.keys().hasAll([
+          'id',
+          'amount',
+          'categoryId',
+          'date',
+          'merchant',
+          'paymentMethod',
+          'createdByUid',
+          'createdByName',
+          'createdByEmail',
+          'createdAt',
+          'updatedAt',
+          'updatedByUid',
+          'updatedByName'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'amount',
+          'categoryId',
+          'date',
+          'merchant',
+          'paymentMethod',
+          'note',
+          'receiptThumbnail',
+          'createdByUid',
+          'createdByName',
+          'createdByEmail',
+          'createdAt',
+          'updatedAt',
+          'updatedByUid',
+          'updatedByName'
+        ])
+        && isValidId(data.id)
+        && data.id == expenseId
+        && (data.amount is int || data.amount is float)
+        && data.amount > 0
+        && isValidId(data.categoryId)
+        && isValidIsoDate(data.date)
+        && data.merchant is string && data.merchant.size() >= 1 && data.merchant.size() <= 120
+        && data.paymentMethod is string && data.paymentMethod.size() <= 32 && data.paymentMethod in ['Nakit', 'Kredi Kartı', 'Banka Kartı']
+        && (!('note' in data) || (data.note is string && data.note.size() <= 300))
+        && (!('receiptThumbnail' in data) || (data.receiptThumbnail is string && data.receiptThumbnail.size() <= 60000))
+        && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
+        && data.createdByName is string && data.createdByName.size() >= 1 && data.createdByName.size() <= 80
+        && data.createdByEmail is string && data.createdByEmail.size() >= 3 && data.createdByEmail.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128
+        && data.updatedByName is string && data.updatedByName.size() >= 1 && data.updatedByName.size() <= 80;
+    }
+
+    function isValidExtraIncome(data, incomeId) {
+      return data.keys().hasAll([
+          'id',
+          'amount',
+          'date',
+          'description',
+          'createdByUid',
+          'createdByName',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'amount',
+          'date',
+          'description',
+          'createdByUid',
+          'createdByName',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == incomeId
+        && (data.amount is int || data.amount is float)
+        && data.amount > 0
+        && isValidIsoDate(data.date)
+        && data.description is string && data.description.size() >= 1 && data.description.size() <= 160
+        && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
+        && data.createdByName is string && data.createdByName.size() >= 1 && data.createdByName.size() <= 80
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPeriodBalance(data, periodKey) {
+      return data.keys().hasAll([
+          'monthKey',
+          'startingBalance',
+          'carryOverFromPrev',
+          'createdByUid',
+          'createdByName',
+          'updatedByUid',
+          'updatedByName',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'monthKey',
+          'startingBalance',
+          'carryOverFromPrev',
+          'note',
+          'createdByUid',
+          'createdByName',
+          'updatedByUid',
+          'updatedByName',
+          'updatedAt'
+        ])
+        && isValidMonthKey(data.monthKey)
+        && data.monthKey == periodKey
+        && (data.startingBalance is int || data.startingBalance is float)
+        && data.startingBalance >= 0
+        && data.carryOverFromPrev is bool
+        && (!('note' in data) || (data.note is string && data.note.size() <= 160))
+        && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
+        && data.createdByName is string && data.createdByName.size() >= 1 && data.createdByName.size() <= 80
+        && data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128
+        && data.updatedByName is string && data.updatedByName.size() >= 1 && data.updatedByName.size() <= 80
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBudgetLimit(data, categoryId) {
+      return data.keys().hasAll(['categoryId', 'limit', 'updatedByUid', 'updatedByName', 'updatedAt'])
+        && data.keys().hasOnly(['categoryId', 'limit', 'updatedByUid', 'updatedByName', 'updatedAt'])
+        && isValidId(data.categoryId)
+        && data.categoryId == categoryId
+        && (data.limit is int || data.limit is float)
+        && data.limit > 0
+        && data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128
+        && data.updatedByName is string && data.updatedByName.size() >= 1 && data.updatedByName.size() <= 80
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidGoldSavingsItem(data, holdingId) {
+      return data.keys().hasAll([
+          'id',
+          'kind',
+          'type',
+          'amount',
+          'unitPriceTry',
+          'createdByUid',
+          'createdByName',
+          'updatedByUid',
+          'updatedByName',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'kind',
+          'type',
+          'amount',
+          'unitPriceTry',
+          'createdByUid',
+          'createdByName',
+          'updatedByUid',
+          'updatedByName',
+          'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == holdingId
+        && data.kind == 'gold'
+        && data.type is string && data.type.size() <= 24 && data.type in ['gram', 'ceyrek', 'yarim', 'tam', 'cumhuriyet', 'bilezik22']
+        && (data.amount is int || data.amount is float) && data.amount > 0
+        && (data.unitPriceTry is int || data.unitPriceTry is float) && data.unitPriceTry >= 0
+        && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
+        && data.createdByName is string && data.createdByName.size() >= 1 && data.createdByName.size() <= 80
+        && data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128
+        && data.updatedByName is string && data.updatedByName.size() >= 1 && data.updatedByName.size() <= 80
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFxSavingsItem(data, holdingId) {
+      return data.keys().hasAll([
+          'id',
+          'kind',
+          'currency',
+          'amount',
+          'rateTry',
+          'createdByUid',
+          'createdByName',
+          'updatedByUid',
+          'updatedByName',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'kind',
+          'currency',
+          'amount',
+          'rateTry',
+          'createdByUid',
+          'createdByName',
+          'updatedByUid',
+          'updatedByName',
+          'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == holdingId
+        && data.kind == 'fx'
+        && data.currency is string && data.currency.size() >= 2 && data.currency.size() <= 6 && data.currency.matches('^[A-Z]{2,6}$')
+        && (data.amount is int || data.amount is float) && data.amount > 0
+        && (data.rateTry is int || data.rateTry is float) && data.rateTry >= 0
+        && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
+        && data.createdByName is string && data.createdByName.size() >= 1 && data.createdByName.size() <= 80
+        && data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128
+        && data.updatedByName is string && data.updatedByName.size() >= 1 && data.updatedByName.size() <= 80
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCashSavingsItem(data, holdingId) {
+      return data.keys().hasAll([
+          'id',
+          'kind',
+          'label',
+          'amountTry',
+          'createdByUid',
+          'createdByName',
+          'updatedByUid',
+          'updatedByName',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'kind',
+          'label',
+          'amountTry',
+          'createdByUid',
+          'createdByName',
+          'updatedByUid',
+          'updatedByName',
+          'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == holdingId
+        && data.kind == 'cash'
+        && data.label is string && data.label.size() >= 1 && data.label.size() <= 80
+        && (data.amountTry is int || data.amountTry is float) && data.amountTry >= 0
+        && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
+        && data.createdByName is string && data.createdByName.size() >= 1 && data.createdByName.size() <= 80
+        && data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128
+        && data.updatedByName is string && data.updatedByName.size() >= 1 && data.updatedByName.size() <= 80
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSavingsItem(data, holdingId) {
+      return isValidGoldSavingsItem(data, holdingId)
+        || isValidFxSavingsItem(data, holdingId)
+        || isValidCashSavingsItem(data, holdingId);
+    }
+
+    function isValidSavingsHistoryPoint(data, historyId) {
+      return data.keys().hasAll([
+          'id',
+          'date',
+          'totalTry',
+          'goldTry',
+          'fxTry',
+          'cashTry',
+          'note',
+          'createdByUid',
+          'createdByName',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'date',
+          'totalTry',
+          'goldTry',
+          'fxTry',
+          'cashTry',
+          'note',
+          'createdByUid',
+          'createdByName',
+          'createdAt'
+        ])
+        && isValidId(data.id)
+        && data.id == historyId
+        && data.date is string && data.date.size() >= 10 && data.date.size() <= 32
+        && (data.totalTry is int || data.totalTry is float) && data.totalTry >= 0
+        && (data.goldTry is int || data.goldTry is float) && data.goldTry >= 0
+        && (data.fxTry is int || data.fxTry is float) && data.fxTry >= 0
+        && (data.cashTry is int || data.cashTry is float) && data.cashTry >= 0
+        && data.note is string && data.note.size() <= 160
+        && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
+        && data.createdByName is string && data.createdByName.size() >= 1 && data.createdByName.size() <= 80
+        && data.createdAt is timestamp;
+    }
+
+    // --- Top-Level Collection Rules (8 collections) ---
+    match /settings/{settingId} {
+      allow get: if isAllowlistedUser() && isValidId(settingId) && settingId == 'shared';
+      allow create: if isAllowlistedUser()
+        && isValidId(settingId)
+        && settingId == 'shared'
+        && isValidSettings(incoming())
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow update: if isAllowlistedUser()
+        && isValidId(settingId)
+        && settingId == 'shared'
+        && isValidSettings(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'balanceStartDay',
+          'useCustomPeriodForMonthlyViews',
+          'hasSeenCustomPeriodNotice',
+          'updatedByUid',
+          'updatedByName',
+          'updatedAt'
+        ])
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().updatedAt == request.time;
+    }
+
+    match /categories/{categoryId} {
+      allow get: if isAllowlistedUser() && isValidId(categoryId);
+      allow list: if isAllowlistedUser();
+      allow create: if isAllowlistedUser()
+        && isValidId(categoryId)
+        && isValidCategory(incoming(), categoryId)
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAllowlistedUser()
+        && isValidId(categoryId)
+        && isValidCategory(incoming(), categoryId)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'color', 'icon', 'updatedAt'])
+        && incoming().id == existing().id
+        && incoming().isDefault == existing().isDefault
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isAllowlistedUser()
+        && isValidId(categoryId)
+        && categoryId != 'cat_diger';
+    }
+
+    match /expenses/{expenseId} {
+      allow get: if isAllowlistedUser() && isValidId(expenseId);
+      allow list: if isAllowlistedUser();
+      allow create: if isAllowlistedUser()
+        && isValidId(expenseId)
+        && isValidExpense(incoming(), expenseId)
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdByEmail.lower() == request.auth.token.email.lower()
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAllowlistedUser()
+        && isValidId(expenseId)
+        && isValidExpense(incoming(), expenseId)
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'amount',
+          'categoryId',
+          'date',
+          'merchant',
+          'paymentMethod',
+          'note',
+          'receiptThumbnail',
+          'updatedAt',
+          'updatedByUid',
+          'updatedByName'
+        ])
+        && incoming().id == existing().id
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdByName == existing().createdByName
+        && incoming().createdByEmail == existing().createdByEmail
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow delete: if isAllowlistedUser() && isValidId(expenseId);
+    }
+
+    match /extraIncomes/{incomeId} {
+      allow get: if isAllowlistedUser() && isValidId(incomeId);
+      allow list: if isAllowlistedUser();
+      allow create: if isAllowlistedUser()
+        && isValidId(incomeId)
+        && isValidExtraIncome(incoming(), incomeId)
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAllowlistedUser()
+        && isValidId(incomeId)
+        && isValidExtraIncome(incoming(), incomeId)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['amount', 'date', 'description', 'updatedAt'])
+        && incoming().id == existing().id
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdByName == existing().createdByName
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isAllowlistedUser() && isValidId(incomeId);
+    }
+
+    match /periodBalances/{periodKey} {
+      allow get: if isAllowlistedUser() && isValidId(periodKey);
+      allow list: if isAllowlistedUser();
+      allow create: if isAllowlistedUser()
+        && isValidId(periodKey)
+        && isValidPeriodBalance(incoming(), periodKey)
+        && incoming().createdByUid == request.auth.uid
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow update: if isAllowlistedUser()
+        && isValidId(periodKey)
+        && isValidPeriodBalance(incoming(), periodKey)
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'startingBalance',
+          'carryOverFromPrev',
+          'note',
+          'updatedByUid',
+          'updatedByName',
+          'updatedAt'
+        ])
+        && incoming().monthKey == existing().monthKey
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdByName == existing().createdByName
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow delete: if isAllowlistedUser() && isValidId(periodKey);
+    }
+
+    match /budgets/{categoryId} {
+      allow get: if isAllowlistedUser() && isValidId(categoryId);
+      allow list: if isAllowlistedUser();
+      allow create: if isAllowlistedUser()
+        && isValidId(categoryId)
+        && isValidBudgetLimit(incoming(), categoryId)
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow update: if isAllowlistedUser()
+        && isValidId(categoryId)
+        && isValidBudgetLimit(incoming(), categoryId)
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'limit',
+          'updatedByUid',
+          'updatedByName',
+          'updatedAt'
+        ])
+        && incoming().categoryId == existing().categoryId
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow delete: if isAllowlistedUser() && isValidId(categoryId);
+    }
+
+    match /savingsItems/{holdingId} {
+      allow get: if isAllowlistedUser() && isValidId(holdingId);
+      allow list: if isAllowlistedUser();
+      allow create: if isAllowlistedUser()
+        && isValidId(holdingId)
+        && isValidSavingsItem(incoming(), holdingId)
+        && incoming().createdByUid == request.auth.uid
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow update: if isAllowlistedUser()
+        && isValidId(holdingId)
+        && isValidSavingsItem(incoming(), holdingId)
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'type',
+          'currency',
+          'label',
+          'amount',
+          'unitPriceTry',
+          'rateTry',
+          'amountTry',
+          'updatedByUid',
+          'updatedByName',
+          'updatedAt'
+        ])
+        && incoming().id == existing().id
+        && incoming().kind == existing().kind
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdByName == existing().createdByName
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow delete: if isAllowlistedUser() && isValidId(holdingId);
+    }
+
+    match /savingsHistory/{historyId} {
+      allow get: if isAllowlistedUser() && isValidId(historyId);
+      allow list: if isAllowlistedUser();
+      allow create: if isAllowlistedUser()
+        && isValidId(historyId)
+        && isValidSavingsHistoryPoint(incoming(), historyId)
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow delete: if isAllowlistedUser() && isValidId(historyId);
+    }
+  }
+}
