@@ -1,8 +1,10 @@
-import { useRef, useState } from "react";
+import { useState, useRef } from "react";
 import {
   AlertCircle,
   Camera,
   Check,
+  ChevronDown,
+  ChevronUp,
   ImagePlus,
   Loader2,
   PenLine,
@@ -10,7 +12,13 @@ import {
   Split,
   Trash2,
 } from "lucide-react";
-import { analyzeReceiptImage } from "../services/geminiClient";
+import { getAppCheckStatus } from "../firebase";
+import {
+  AiClientError,
+  analyzeReceiptImage,
+  sanitizeTechnicalMessage,
+  type AiErrorTechnicalDetails,
+} from "../services/geminiClient";
 import type { Category, Expense, PaymentMethod } from "../types/finance";
 import {
   type SplitReceiptDraftItem,
@@ -47,6 +55,9 @@ export function ReceiptScanTab({
 
   const [phase, setPhase] = useState<"idle" | "loading" | "confirm" | "error">("idle");
   const [errorMsg, setErrorMsg] = useState<string>("");
+  const [errorDetails, setErrorDetails] = useState<AiErrorTechnicalDetails | null>(null);
+  const [showTechDetails, setShowTechDetails] = useState(false);
+  const [showAppCheckTechDetails, setShowAppCheckTechDetails] = useState(false);
   const [thumbnail, setThumbnail] = useState<string>("");
 
   // Editable confirmation fields
@@ -78,6 +89,8 @@ export function ReceiptScanTab({
     if (!file) return;
     setPhase("loading");
     setErrorMsg("");
+    setErrorDetails(null);
+    setShowTechDetails(false);
     setValidationError(null);
 
     try {
@@ -105,11 +118,32 @@ export function ReceiptScanTab({
       setSplitByCategory(false);
       setPhase("confirm");
     } catch (err) {
-      setErrorMsg(
-        err instanceof Error
-          ? err.message
-          : "Fiş okunamadı. Lütfen daha net bir fotoğraf deneyin veya manuel girin."
-      );
+      if (err instanceof AiClientError) {
+        setErrorMsg(err.message);
+        setErrorDetails(err.technicalDetails);
+      } else {
+        const errObj =
+          err && typeof err === "object"
+            ? (err as { code?: unknown; message?: unknown })
+            : null;
+        const details: AiErrorTechnicalDetails = {
+          code:
+            errObj && typeof errObj.code === "string" && errObj.code
+              ? errObj.code
+              : "client/scan-error",
+          message: sanitizeTechnicalMessage(
+            err instanceof Error ? err.message : String(err || "Bilinmeyen hata")
+          ),
+          model: "—",
+        };
+        console.error("[Cüzdanım Fiş Okuma Hatası]", details);
+        setErrorMsg(
+          err instanceof Error
+            ? err.message
+            : "Fiş okunamadı. Lütfen daha net bir fotoğraf deneyin veya manuel girin."
+        );
+        setErrorDetails(details);
+      }
       setPhase("error");
     }
   };
@@ -117,11 +151,15 @@ export function ReceiptScanTab({
   const resetScanner = () => {
     setPhase("idle");
     setErrorMsg("");
+    setErrorDetails(null);
+    setShowTechDetails(false);
     setValidationError(null);
     setThumbnail("");
     setItems([]);
     setSplitByCategory(false);
   };
+
+  const appCheckStatus = getAppCheckStatus();
 
   const handleConfirmSave = (e: React.FormEvent) => {
     e.preventDefault();
@@ -199,6 +237,59 @@ export function ReceiptScanTab({
         }}
       />
 
+      {appCheckStatus.error && phase !== "error" && (
+        <div
+          role="alert"
+          className="rounded-2xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 p-4 space-y-2.5 text-left"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertCircle
+              className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5"
+              aria-hidden="true"
+            />
+            <div className="space-y-1 min-w-0 flex-1">
+              <p className="text-sm font-semibold text-amber-900 dark:text-amber-200">
+                Güvenlik doğrulaması (App Check) başlatılamadı
+              </p>
+              <p className="text-xs text-amber-800 dark:text-amber-300">
+                Fiş okuma özelliği çalışmayabilir. Sayfayı yenileyebilir veya harcamayı manuel girebilirsiniz.
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setShowAppCheckTechDetails((prev) => !prev)}
+            aria-expanded={showAppCheckTechDetails}
+            className="w-full min-h-[38px] px-3 py-1.5 rounded-xl border border-amber-200 dark:border-amber-800 bg-white/80 dark:bg-slate-900/70 text-xs font-semibold text-amber-900 dark:text-amber-200 flex items-center justify-between gap-2 hover:bg-white dark:hover:bg-slate-900 transition-colors"
+          >
+            <span>Teknik ayrıntı</span>
+            {showAppCheckTechDetails ? (
+              <ChevronUp className="w-4 h-4 shrink-0" aria-hidden="true" />
+            ) : (
+              <ChevronDown className="w-4 h-4 shrink-0" aria-hidden="true" />
+            )}
+          </button>
+
+          {showAppCheckTechDetails && (
+            <div className="rounded-xl border border-amber-200 dark:border-amber-800 bg-white/90 dark:bg-slate-950/70 p-3 text-xs font-mono-num text-slate-700 dark:text-slate-300 space-y-1.5 break-words">
+              <p>
+                <span className="font-semibold text-slate-900 dark:text-slate-100">Hata kodu:</span>{" "}
+                {appCheckStatus.errorCode || "app-check/init-failed"}
+              </p>
+              <p>
+                <span className="font-semibold text-slate-900 dark:text-slate-100">Hata mesajı:</span>{" "}
+                {sanitizeTechnicalMessage(appCheckStatus.error)}
+              </p>
+              <p>
+                <span className="font-semibold text-slate-900 dark:text-slate-100">Denenen model:</span>{" "}
+                —
+              </p>
+            </div>
+          )}
+        </div>
+      )}
+
       {phase === "idle" && (
         <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 sm:p-10 shadow-sm text-center space-y-6">
           <div className="w-16 h-16 mx-auto rounded-2xl bg-teal-50 dark:bg-teal-950/60 text-teal-600 dark:text-teal-400 flex items-center justify-center">
@@ -273,6 +364,40 @@ export function ReceiptScanTab({
             </h2>
             <p className="text-sm text-slate-600 dark:text-slate-400">{errorMsg}</p>
           </div>
+
+          {errorDetails && (
+            <div className="max-w-md mx-auto text-left">
+              <button
+                type="button"
+                onClick={() => setShowTechDetails((prev) => !prev)}
+                aria-expanded={showTechDetails}
+                className="w-full min-h-[40px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 text-xs font-semibold text-slate-600 dark:text-slate-300 flex items-center justify-between gap-2 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              >
+                <span>Teknik ayrıntı</span>
+                {showTechDetails ? (
+                  <ChevronUp className="w-4 h-4 shrink-0" aria-hidden="true" />
+                ) : (
+                  <ChevronDown className="w-4 h-4 shrink-0" aria-hidden="true" />
+                )}
+              </button>
+              {showTechDetails && (
+                <div className="mt-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950/70 p-3 text-xs font-mono-num text-slate-700 dark:text-slate-300 space-y-1.5 break-words">
+                  <p>
+                    <span className="font-semibold text-slate-900 dark:text-slate-100">Hata kodu:</span>{" "}
+                    {errorDetails.code || "—"}
+                  </p>
+                  <p>
+                    <span className="font-semibold text-slate-900 dark:text-slate-100">Hata mesajı:</span>{" "}
+                    {errorDetails.message || "—"}
+                  </p>
+                  <p>
+                    <span className="font-semibold text-slate-900 dark:text-slate-100">Denenen model:</span>{" "}
+                    {errorDetails.model || "—"}
+                  </p>
+                </div>
+              )}
+            </div>
+          )}
           <div className="flex flex-col sm:flex-row items-center justify-center gap-3 max-w-md mx-auto">
             <button
               type="button"

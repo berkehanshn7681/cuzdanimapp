@@ -40,6 +40,7 @@ export const app: FirebaseApp = initializeApp(firebaseConfig);
 // App Check MUST be initialized before Auth, Firestore, and AI Logic
 let appCheckInstance: AppCheck | null = null;
 let appCheckInitError: string | null = null;
+let appCheckInitErrorCode: string | null = null;
 
 if (typeof window !== "undefined") {
   try {
@@ -48,16 +49,33 @@ if (typeof window !== "undefined") {
       isTokenAutoRefreshEnabled: true,
     });
   } catch (err) {
+    const errObj =
+      err && typeof err === "object"
+        ? (err as { code?: unknown; message?: unknown })
+        : null;
+    appCheckInitErrorCode =
+      errObj && typeof errObj.code === "string" && errObj.code
+        ? errObj.code
+        : "app-check/init-failed";
     appCheckInitError =
-      err instanceof Error ? err.message : "App Check başlatılamadı.";
-    console.warn("Firebase App Check başlatılamadı:", err);
+      err instanceof Error ? err.message : String(err || "App Check başlatılamadı.");
+    console.error("[Cüzdanım App Check Hatası]", {
+      code: appCheckInitErrorCode,
+      message: appCheckInitError,
+      model: "—",
+    });
   }
 }
 
-export function getAppCheckStatus(): { ready: boolean; error: string | null } {
+export function getAppCheckStatus(): {
+  ready: boolean;
+  error: string | null;
+  errorCode: string | null;
+} {
   return {
     ready: Boolean(appCheckInstance) && !appCheckInitError,
     error: appCheckInitError,
+    errorCode: appCheckInitErrorCode,
   };
 }
 

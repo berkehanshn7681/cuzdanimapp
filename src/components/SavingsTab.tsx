@@ -2,6 +2,8 @@ import { useMemo, useState } from "react";
 import {
   Banknote,
   Check,
+  ChevronDown,
+  ChevronUp,
   Coins,
   DollarSign,
   Edit2,
@@ -26,7 +28,12 @@ import {
   YAxis,
 } from "recharts";
 import { DEFAULT_FX_CURRENCIES, GOLD_TYPES } from "../constants/defaults";
-import { fetchLiveRates } from "../services/geminiClient";
+import {
+  AiClientError,
+  fetchLiveRates,
+  sanitizeTechnicalMessage,
+  type AiErrorTechnicalDetails,
+} from "../services/geminiClient";
 import type {
   CashHolding,
   FetchedRatesResult,
@@ -100,6 +107,8 @@ export function SavingsTab({
   // Live rate fetching via Gemini Google Search grounding
   const [fetchingRates, setFetchingRates] = useState(false);
   const [ratesError, setRatesError] = useState<string | null>(null);
+  const [ratesErrorDetails, setRatesErrorDetails] = useState<AiErrorTechnicalDetails | null>(null);
+  const [showRatesTechDetails, setShowRatesTechDetails] = useState(false);
   const [fetchedProposal, setFetchedProposal] = useState<FetchedRatesResult | null>(null);
   const [draftGoldRates, setDraftGoldRates] = useState<Record<string, string>>({});
   const [draftFxRates, setDraftFxRates] = useState<Record<string, string>>({});
@@ -245,6 +254,8 @@ export function SavingsTab({
   const handleFetchRates = async () => {
     setFetchingRates(true);
     setRatesError(null);
+    setRatesErrorDetails(null);
+    setShowRatesTechDetails(false);
     try {
       const fxCodes = Array.from(
         new Set([...DEFAULT_FX_CURRENCIES, ...savings.fx.map((f) => f.currency)])
@@ -264,11 +275,25 @@ export function SavingsTab({
       }
       setDraftFxRates(fDraft);
     } catch (err) {
-      setRatesError(
-        err instanceof Error
-          ? err.message
-          : "Güncel fiyatlar çekilemedi. Fiyatları manuel olarak güncelleyebilirsiniz."
-      );
+      if (err instanceof AiClientError) {
+        setRatesError(err.message);
+        setRatesErrorDetails(err.technicalDetails);
+      } else {
+        const details: AiErrorTechnicalDetails = {
+          code: "client/rates-error",
+          message: sanitizeTechnicalMessage(
+            err instanceof Error ? err.message : String(err || "Bilinmeyen hata")
+          ),
+          model: "—",
+        };
+        console.error("[Cüzdanım Kur Hatası]", details);
+        setRatesError(
+          err instanceof Error
+            ? err.message
+            : "Güncel fiyatlar çekilemedi. Fiyatları manuel olarak güncelleyebilirsiniz."
+        );
+        setRatesErrorDetails(details);
+      }
     } finally {
       setFetchingRates(false);
     }
@@ -325,17 +350,55 @@ export function SavingsTab({
           {ratesError && (
             <div
               role="alert"
-              className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 text-xs sm:text-sm text-amber-800 dark:text-amber-300 flex items-start justify-between gap-2"
+              className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 text-xs sm:text-sm text-amber-800 dark:text-amber-300 space-y-2"
             >
-              <span>{ratesError}</span>
-              <button
-                type="button"
-                onClick={() => setRatesError(null)}
-                aria-label="Uyarıyı kapat"
-                className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-lg hover:bg-amber-100 dark:hover:bg-amber-900/50 shrink-0"
-              >
-                <X className="w-4 h-4" />
-              </button>
+              <div className="flex items-start justify-between gap-2">
+                <span>{ratesError}</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRatesError(null);
+                    setRatesErrorDetails(null);
+                  }}
+                  aria-label="Uyarıyı kapat"
+                  className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-lg hover:bg-amber-100 dark:hover:bg-amber-900/50 shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              {ratesErrorDetails && (
+                <div>
+                  <button
+                    type="button"
+                    onClick={() => setShowRatesTechDetails((prev) => !prev)}
+                    aria-expanded={showRatesTechDetails}
+                    className="w-full min-h-[34px] px-3 py-1 rounded-lg border border-amber-200 dark:border-amber-800 bg-white/70 dark:bg-slate-900/60 text-xs font-semibold text-amber-900 dark:text-amber-200 flex items-center justify-between gap-2"
+                  >
+                    <span>Teknik ayrıntı</span>
+                    {showRatesTechDetails ? (
+                      <ChevronUp className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    ) : (
+                      <ChevronDown className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    )}
+                  </button>
+                  {showRatesTechDetails && (
+                    <div className="mt-1.5 rounded-lg border border-amber-200 dark:border-amber-800 bg-white/90 dark:bg-slate-950/70 p-2.5 text-xs font-mono-num text-slate-700 dark:text-slate-300 space-y-1 break-words">
+                      <p>
+                        <span className="font-semibold text-slate-900 dark:text-slate-100">Hata kodu:</span>{" "}
+                        {ratesErrorDetails.code || "—"}
+                      </p>
+                      <p>
+                        <span className="font-semibold text-slate-900 dark:text-slate-100">Hata mesajı:</span>{" "}
+                        {ratesErrorDetails.message || "—"}
+                      </p>
+                      <p>
+                        <span className="font-semibold text-slate-900 dark:text-slate-100">Denenen model:</span>{" "}
+                        {ratesErrorDetails.model || "—"}
+                      </p>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
 

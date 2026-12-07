@@ -1,9 +1,23 @@
 import { getGenerativeModel, Schema } from "firebase/ai";
+import { GEMINI_MODEL_FALLBACK_ORDER } from "../constants/aiModels";
 import { getAppCheckStatus, getFirebaseAI } from "../firebase";
 import type { FetchedRatesResult, ReceiptAnalysisResult } from "../types/finance";
 
-const PRIMARY_FLASH_MODEL = "gemini-2.5-flash";
-const FALLBACK_FLASH_MODEL = "gemini-2.0-flash";
+export interface AiErrorTechnicalDetails {
+  code: string;
+  message: string;
+  model: string;
+}
+
+export class AiClientError extends Error {
+  technicalDetails: AiErrorTechnicalDetails;
+
+  constructor(userMessage: string, technicalDetails: AiErrorTechnicalDetails) {
+    super(userMessage);
+    this.name = "AiClientError";
+    this.technicalDetails = technicalDetails;
+  }
+}
 
 const DEFAULT_CATEGORY_NAMES = [
   "Gıda",
@@ -60,7 +74,21 @@ interface CachedRatesEntry {
 const ratesCache = new Map<string, CachedRatesEntry>();
 const RATES_CACHE_TTL_MS = 5 * 60 * 1000;
 
-function getErrorInfo(error: unknown): { code: string; status?: number; message: string } {
+export function sanitizeTechnicalMessage(raw: string): string {
+  return raw
+    .replace(/([?&]key=)[^&\s]+/gi, "$1[REDACTED]")
+    .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[REDACTED]")
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer [REDACTED]")
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[REDACTED]")
+    .trim()
+    .slice(0, 600);
+}
+
+export function getErrorInfo(error: unknown): {
+  code: string;
+  status?: number;
+  message: string;
+} {
   if (!error || typeof error !== "object") {
     return { code: "", message: String(error ?? "") };
   }
@@ -68,7 +96,7 @@ function getErrorInfo(error: unknown): { code: string; status?: number; message:
     code?: unknown;
     status?: unknown;
     message?: unknown;
-    customData?: { httpStatus?: unknown };
+    customData?: { httpStatus?: unknown; status?: unknown };
   };
   const code = typeof errObj.code === "string" ? errObj.code : "";
   const message = typeof errObj.message === "string" ? errObj.message : String(error);
@@ -77,11 +105,13 @@ function getErrorInfo(error: unknown): { code: string; status?: number; message:
       ? errObj.status
       : typeof errObj.customData?.httpStatus === "number"
       ? errObj.customData.httpStatus
+      : typeof errObj.customData?.status === "number"
+      ? errObj.customData.status
       : undefined;
   return { code, status, message };
 }
 
-function isQuotaError(error: unknown): boolean {
+export function isQuotaError(error: unknown): boolean {
   const { code, status, message } = getErrorInfo(error);
   return (
     status === 429 ||
@@ -92,7 +122,7 @@ function isQuotaError(error: unknown): boolean {
   );
 }
 
-function isAppCheckOrAuthError(error: unknown): boolean {
+export function isAppCheckOrAuthError(error: unknown): boolean {
   const { code, status, message } = getErrorInfo(error);
   const lower = `${code} ${message}`.toLowerCase();
   return (
@@ -107,13 +137,25 @@ function isAppCheckOrAuthError(error: unknown): boolean {
   );
 }
 
-function isModelNotFoundError(error: unknown): boolean {
-  const { status, message } = getErrorInfo(error);
+export function isModelUnavailableError(error: unknown): boolean {
+  const { code, status, message } = getErrorInfo(error);
+  const lower = `${code} ${message}`.toLowerCase();
+  if (isQuotaError(error) || isAppCheckOrAuthError(error)) {
+    return false;
+  }
   return (
     status === 404 ||
-    message.includes("404") ||
-    message.includes("NOT_FOUND") ||
-    message.toLowerCase().includes("not found")
+    lower.includes("not_found") ||
+    lower.includes("not found") ||
+    lower.includes("model_not_found") ||
+    lower.includes("not supported") ||
+    lower.includes("unsupported") ||
+    lower.includes("deprecated") ||
+    lower.includes("retired") ||
+    lower.includes("no longer available") ||
+    lower.includes("invalid model") ||
+    lower.includes("unknown model") ||
+    (lower.includes("404") && (lower.includes("model") || lower.includes("ai/")))
   );
 }
 
@@ -139,41 +181,105 @@ async function withRetry<T>(fn: () => Promise<T>, maxRetries = 1): Promise<T> {
   throw lastError;
 }
 
-function classifyAiClientError(error: unknown, context: "receipt" | "rates"): Error {
+async function generateWithModelFallback<T>(
+  callModel: (modelName: string) => Promise<T>
+): Promise<{ result: T; modelUsed: string; attemptedModels: string[] }> {
+  const attemptedModels: string[] = [];
+  for (let i = 0; i < GEMINI_MODEL_FALLBACK_ORDER.length; i++) {
+    const modelName = GEMINI_MODEL_FALLBACK_ORDER[i];
+    attemptedModels.push(modelName);
+    try {
+      const result = await callModel(modelName);
+      return { result, modelUsed: modelName, attemptedModels };
+    } catch (err) {
+      const hasNext = i < GEMINI_MODEL_FALLBACK_ORDER.length - 1;
+      if (hasNext && isModelUnavailableError(err)) {
+        continue;
+      }
+      throw { rawError: err, attemptedModels };
+    }
+  }
+  throw {
+    rawError: new Error("Hiçbir model çalıştırılamadı."),
+    attemptedModels,
+  };
+}
+
+function classifyAiClientError(
+  caught: unknown,
+  context: "receipt" | "rates",
+  fallbackModels: string[]
+): AiClientError {
+  const wrapped =
+    caught && typeof caught === "object" && "rawError" in caught
+      ? (caught as { rawError: unknown; attemptedModels?: string[] })
+      : { rawError: caught, attemptedModels: fallbackModels };
+
+  const error = wrapped.rawError;
+  const attemptedModels =
+    wrapped.attemptedModels && wrapped.attemptedModels.length > 0
+      ? wrapped.attemptedModels
+      : fallbackModels;
+  const modelLabel = attemptedModels.join(" → ") || GEMINI_MODEL_FALLBACK_ORDER[0];
+
   const appCheckStatus = getAppCheckStatus();
+  const { code, status, message } = getErrorInfo(error);
+
+  const resolvedCode =
+    appCheckStatus.error && !code
+      ? appCheckStatus.errorCode || "app-check/init-failed"
+      : code || (status ? `HTTP ${status}` : "Bilinmeyen hata");
+
+  const combinedRawMessage = appCheckStatus.error
+    ? message && message !== appCheckStatus.error
+      ? `App Check: ${appCheckStatus.error} | ${message}`
+      : `App Check: ${appCheckStatus.error}`
+    : message || "Bilinmeyen hata";
+
+  const technicalDetails: AiErrorTechnicalDetails = {
+    code: resolvedCode,
+    message: sanitizeTechnicalMessage(combinedRawMessage),
+    model: modelLabel,
+  };
+
+  console.error("[Cüzdanım AI Hatası]", technicalDetails);
+
   if (appCheckStatus.error || isAppCheckOrAuthError(error)) {
-    return new Error(
+    return new AiClientError(
       context === "rates"
         ? "Güvenlik doğrulaması (App Check / reCAPTCHA) tamamlanamadığı için canlı fiyat çekilemedi. Reklam engelleyiciniz varsa bu site için kapatıp tekrar deneyebilir veya fiyatları manuel güncelleyebilirsiniz."
-        : "Güvenlik doğrulaması (App Check / reCAPTCHA) tamamlanamadığı için fiş okunamadı. Reklam engelleyiciniz varsa bu site için kapatıp tekrar deneyebilir veya harcamayı manuel girebilirsiniz."
+        : "Güvenlik doğrulaması (App Check / reCAPTCHA) tamamlanamadığı için fiş okunamadı. Reklam engelleyiciniz varsa bu site için kapatıp tekrar deneyebilir veya harcamayı manuel girebilirsiniz.",
+      technicalDetails
     );
   }
 
   if (isQuotaError(error)) {
-    return new Error(
+    return new AiClientError(
       context === "rates"
         ? "Güncel fiyat çekme ücretsiz kotası geçici olarak doldu. Kısa süre sonra tekrar deneyebilir veya fiyatları manuel güncelleyebilirsiniz."
-        : "Fiş okuma istek sınırı geçici olarak doldu. Kısa bir süre sonra tekrar deneyebilir veya harcamayı manuel girebilirsiniz."
+        : "Fiş okuma istek sınırı geçici olarak doldu. Kısa bir süre sonra tekrar deneyebilir veya harcamayı manuel girebilirsiniz.",
+      technicalDetails
     );
   }
 
-  const { message } = getErrorInfo(error);
   if (message.toLowerCase().includes("network") || message.toLowerCase().includes("offline")) {
-    return new Error(
+    return new AiClientError(
       context === "rates"
         ? "İnternet bağlantısı kurulamadı. Çevrimdışıyken fiyatları manuel olarak güncelleyebilirsiniz."
-        : "İnternet bağlantısı kurulamadı. Bağlantınızı kontrol edip tekrar deneyin veya harcamayı manuel girin."
+        : "İnternet bağlantısı kurulamadı. Bağlantınızı kontrol edip tekrar deneyin veya harcamayı manuel girin.",
+      technicalDetails
     );
   }
 
   if (error instanceof Error && error.message.includes("toplam tutar")) {
-    return error;
+    return new AiClientError(error.message, technicalDetails);
   }
 
-  return new Error(
+  return new AiClientError(
     context === "rates"
       ? "Güncel piyasa fiyatları şu anda alınamadı. Fiyatları manuel olarak güncelleyebilirsiniz."
-      : "Fiş analiz edilemedi. Daha aydınlık ve düz bir fotoğraf deneyebilir veya harcamayı manuel girebilirsiniz."
+      : "Fiş analiz edilemedi. Daha aydınlık ve düz bir fotoğraf deneyebilir veya harcamayı manuel girebilirsiniz.",
+    technicalDetails
   );
 }
 
@@ -195,7 +301,11 @@ export async function analyzeReceiptImage(params: {
   categories: string[];
 }): Promise<ReceiptAnalysisResult> {
   if (!params.imageBase64) {
-    throw new Error("Fiş görseli bulunamadı.");
+    throw new AiClientError("Fiş görseli bulunamadı.", {
+      code: "validation/empty-image",
+      message: "Fiş görseli boş.",
+      model: GEMINI_MODEL_FALLBACK_ORDER[0],
+    });
   }
 
   const validCategories =
@@ -218,6 +328,7 @@ export async function analyzeReceiptImage(params: {
   ].join("\n");
 
   const ai = getFirebaseAI();
+  let lastAttemptedModels: string[] = [GEMINI_MODEL_FALLBACK_ORDER[0]];
 
   const callModel = async (modelName: string) => {
     const model = getGenerativeModel(ai, {
@@ -244,16 +355,8 @@ export async function analyzeReceiptImage(params: {
   };
 
   try {
-    let result;
-    try {
-      result = await callModel(PRIMARY_FLASH_MODEL);
-    } catch (primaryErr) {
-      if (isModelNotFoundError(primaryErr)) {
-        result = await callModel(FALLBACK_FLASH_MODEL);
-      } else {
-        throw primaryErr;
-      }
-    }
+    const { result, attemptedModels } = await generateWithModelFallback(callModel);
+    lastAttemptedModels = attemptedModels;
 
     const rawText = result.response.text().trim();
     if (!rawText) {
@@ -296,8 +399,8 @@ export async function analyzeReceiptImage(params: {
             }))
         : [],
     };
-  } catch (error) {
-    throw classifyAiClientError(error, "receipt");
+  } catch (caught) {
+    throw classifyAiClientError(caught, "receipt", lastAttemptedModels);
   }
 }
 
@@ -331,6 +434,7 @@ export async function fetchLiveRates(currencies: string[]): Promise<FetchedRates
   ].join("\n");
 
   const ai = getFirebaseAI();
+  let lastAttemptedModels: string[] = [GEMINI_MODEL_FALLBACK_ORDER[0]];
 
   const callRatesModel = async (modelName: string) => {
     const model = getGenerativeModel(ai, {
@@ -341,16 +445,8 @@ export async function fetchLiveRates(currencies: string[]): Promise<FetchedRates
   };
 
   try {
-    let result;
-    try {
-      result = await callRatesModel(PRIMARY_FLASH_MODEL);
-    } catch (primaryErr) {
-      if (isModelNotFoundError(primaryErr)) {
-        result = await callRatesModel(FALLBACK_FLASH_MODEL);
-      } else {
-        throw primaryErr;
-      }
-    }
+    const { result, attemptedModels } = await generateWithModelFallback(callRatesModel);
+    lastAttemptedModels = attemptedModels;
 
     const rawText = result.response.text();
     const parsed = extractJsonObject(rawText);
@@ -406,7 +502,7 @@ export async function fetchLiveRates(currencies: string[]): Promise<FetchedRates
     });
 
     return payload;
-  } catch (error) {
-    throw classifyAiClientError(error, "rates");
+  } catch (caught) {
+    throw classifyAiClientError(caught, "rates", lastAttemptedModels);
   }
 }
