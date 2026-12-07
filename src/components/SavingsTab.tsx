@@ -391,10 +391,22 @@ export function SavingsTab({
                         <span className="font-semibold text-slate-900 dark:text-slate-100">Hata mesajı:</span>{" "}
                         {ratesErrorDetails.message || "—"}
                       </p>
-                      <p>
-                        <span className="font-semibold text-slate-900 dark:text-slate-100">Denenen model:</span>{" "}
-                        {ratesErrorDetails.model || "—"}
-                      </p>
+                      <div>
+                        <span className="font-semibold text-slate-900 dark:text-slate-100">
+                          Denenen modeller:
+                        </span>
+                        {ratesErrorDetails.attempts && ratesErrorDetails.attempts.length > 0 ? (
+                          <ol className="mt-1 list-decimal list-inside space-y-0.5">
+                            {ratesErrorDetails.attempts.map((att, idx) => (
+                              <li key={`${att.model}-${idx}`}>
+                                {att.model} — {att.code}
+                              </li>
+                            ))}
+                          </ol>
+                        ) : (
+                          <span> {ratesErrorDetails.model || "—"}</span>
+                        )}
+                      </div>
                     </div>
                   )}
                 </div>

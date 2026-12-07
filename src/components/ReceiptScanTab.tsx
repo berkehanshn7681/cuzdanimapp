@@ -390,10 +390,22 @@ export function ReceiptScanTab({
                     <span className="font-semibold text-slate-900 dark:text-slate-100">Hata mesajı:</span>{" "}
                     {errorDetails.message || "—"}
                   </p>
-                  <p>
-                    <span className="font-semibold text-slate-900 dark:text-slate-100">Denenen model:</span>{" "}
-                    {errorDetails.model || "—"}
-                  </p>
+                  <div>
+                    <span className="font-semibold text-slate-900 dark:text-slate-100">
+                      Denenen modeller:
+                    </span>
+                    {errorDetails.attempts && errorDetails.attempts.length > 0 ? (
+                      <ol className="mt-1 list-decimal list-inside space-y-0.5">
+                        {errorDetails.attempts.map((att, idx) => (
+                          <li key={`${att.model}-${idx}`}>
+                            {att.model} — {att.code}
+                          </li>
+                        ))}
+                      </ol>
+                    ) : (
+                      <span> {errorDetails.model || "—"}</span>
+                    )}
+                  </div>
                 </div>
               )}
             </div>

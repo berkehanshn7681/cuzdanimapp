@@ -3,10 +3,16 @@ import { GEMINI_MODEL_FALLBACK_ORDER } from "../constants/aiModels";
 import { getAppCheckStatus, getFirebaseAI } from "../firebase";
 import type { FetchedRatesResult, ReceiptAnalysisResult } from "../types/finance";
 
+export interface AiModelAttempt {
+  model: string;
+  code: string;
+}
+
 export interface AiErrorTechnicalDetails {
   code: string;
   message: string;
   model: string;
+  attempts?: AiModelAttempt[];
 }
 
 export class AiClientError extends Error {
@@ -88,6 +94,7 @@ export function getErrorInfo(error: unknown): {
   code: string;
   status?: number;
   message: string;
+  reason?: string;
 } {
   if (!error || typeof error !== "object") {
     return { code: "", message: String(error ?? "") };
@@ -96,7 +103,13 @@ export function getErrorInfo(error: unknown): {
     code?: unknown;
     status?: unknown;
     message?: unknown;
-    customData?: { httpStatus?: unknown; status?: unknown };
+    reason?: unknown;
+    customData?: {
+      httpStatus?: unknown;
+      status?: unknown;
+      reason?: unknown;
+      errorDetails?: unknown;
+    };
   };
   const code = typeof errObj.code === "string" ? errObj.code : "";
   const message = typeof errObj.message === "string" ? errObj.message : String(error);
@@ -108,18 +121,64 @@ export function getErrorInfo(error: unknown): {
       : typeof errObj.customData?.status === "number"
       ? errObj.customData.status
       : undefined;
-  return { code, status, message };
+  const reason =
+    typeof errObj.reason === "string"
+      ? errObj.reason
+      : typeof errObj.customData?.reason === "string"
+      ? errObj.customData.reason
+      : undefined;
+  return { code, status, message, reason };
+}
+
+function formatAttemptErrorCode(error: unknown): string {
+  const { code, status } = getErrorInfo(error);
+  if (code && status) {
+    return code.includes(String(status)) ? code : `${code} (${status})`;
+  }
+  if (code) return code;
+  if (status) return `HTTP ${status}`;
+  return "Bilinmeyen hata";
+}
+
+function hasOverloadMarkers(error: unknown): boolean {
+  const { code, status, message, reason } = getErrorInfo(error);
+  const lower = `${code} ${message} ${reason ?? ""}`.toLowerCase();
+  return (
+    status === 503 ||
+    /\b503\b/.test(lower) ||
+    lower.includes("overloaded") ||
+    lower.includes("gemini_developer_overloaded") ||
+    lower.includes("unavailable") ||
+    lower.includes("high demand") ||
+    lower.includes("try again later")
+  );
+}
+
+function hasQuotaMarkers(error: unknown): boolean {
+  const { code, message, reason } = getErrorInfo(error);
+  const lower = `${code} ${message} ${reason ?? ""}`.toLowerCase();
+  return lower.includes("resource_exhausted") || lower.includes("quota");
 }
 
 export function isQuotaError(error: unknown): boolean {
+  if (hasOverloadMarkers(error)) {
+    return false;
+  }
+  return hasQuotaMarkers(error);
+}
+
+export function isOverloadError(error: unknown): boolean {
+  if (isAppCheckOrAuthError(error)) {
+    return false;
+  }
+  if (hasOverloadMarkers(error)) {
+    return true;
+  }
+  if (hasQuotaMarkers(error)) {
+    return false;
+  }
   const { code, status, message } = getErrorInfo(error);
-  return (
-    status === 429 ||
-    code.includes("429") ||
-    message.includes("429") ||
-    message.includes("RESOURCE_EXHAUSTED") ||
-    message.toLowerCase().includes("quota")
-  );
+  return status === 429 || code.includes("429") || /\b429\b/.test(message);
 }
 
 export function isAppCheckOrAuthError(error: unknown): boolean {
@@ -140,7 +199,7 @@ export function isAppCheckOrAuthError(error: unknown): boolean {
 export function isModelUnavailableError(error: unknown): boolean {
   const { code, status, message } = getErrorInfo(error);
   const lower = `${code} ${message}`.toLowerCase();
-  if (isQuotaError(error) || isAppCheckOrAuthError(error)) {
+  if (isQuotaError(error) || isOverloadError(error) || isAppCheckOrAuthError(error)) {
     return false;
   }
   return (
@@ -159,68 +218,95 @@ export function isModelUnavailableError(error: unknown): boolean {
   );
 }
 
-async function withRetry<T>(fn: () => Promise<T>, maxRetries = 1): Promise<T> {
-  let lastError: unknown;
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    try {
-      return await fn();
-    } catch (err) {
-      lastError = err;
-      const { status, message } = getErrorInfo(err);
-      const retryable =
-        status === 429 ||
-        status === 503 ||
-        message.includes("UNAVAILABLE") ||
-        message.includes("503");
-      if (!retryable || attempt === maxRetries) {
-        throw err;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 900 * (attempt + 1)));
-    }
-  }
-  throw lastError;
-}
+export const OVERLOAD_RETRY_DELAYS_MS = [1000, 3000] as const;
 
-async function generateWithModelFallback<T>(
-  callModel: (modelName: string) => Promise<T>
-): Promise<{ result: T; modelUsed: string; attemptedModels: string[] }> {
-  const attemptedModels: string[] = [];
-  for (let i = 0; i < GEMINI_MODEL_FALLBACK_ORDER.length; i++) {
-    const modelName = GEMINI_MODEL_FALLBACK_ORDER[i];
-    attemptedModels.push(modelName);
-    try {
-      const result = await callModel(modelName);
-      return { result, modelUsed: modelName, attemptedModels };
-    } catch (err) {
-      const hasNext = i < GEMINI_MODEL_FALLBACK_ORDER.length - 1;
-      if (hasNext && isModelUnavailableError(err)) {
-        continue;
-      }
-      throw { rawError: err, attemptedModels };
-    }
+const defaultSleep = (ms: number) =>
+  new Promise<void>((resolve) => {
+    setTimeout(resolve, ms);
+  });
+
+export async function generateWithModelFallback<T>(
+  callModel: (modelName: string) => Promise<T>,
+  options?: {
+    models?: readonly string[];
+    retryDelaysMs?: readonly number[];
+    sleep?: (ms: number) => Promise<void>;
   }
+): Promise<{ result: T; modelUsed: string; attempts: AiModelAttempt[] }> {
+  const models = options?.models ?? GEMINI_MODEL_FALLBACK_ORDER;
+  const retryDelaysMs = options?.retryDelaysMs ?? OVERLOAD_RETRY_DELAYS_MS;
+  const sleep = options?.sleep ?? defaultSleep;
+  const attempts: AiModelAttempt[] = [];
+  let sawOverload = false;
+
+  for (let i = 0; i < models.length; i++) {
+    const modelName = models[i];
+    let modelError: unknown;
+
+    for (let retryIdx = 0; retryIdx <= retryDelaysMs.length; retryIdx++) {
+      try {
+        const result = await callModel(modelName);
+        return { result, modelUsed: modelName, attempts };
+      } catch (err) {
+        modelError = err;
+        if (isOverloadError(err)) {
+          sawOverload = true;
+          if (retryIdx < retryDelaysMs.length) {
+            await sleep(retryDelaysMs[retryIdx]);
+            continue;
+          }
+        }
+        break;
+      }
+    }
+
+    attempts.push({
+      model: modelName,
+      code: formatAttemptErrorCode(modelError),
+    });
+
+    const hasNext = i < models.length - 1;
+    if (hasNext && (isModelUnavailableError(modelError) || isOverloadError(modelError))) {
+      continue;
+    }
+
+    throw { rawError: modelError, attempts, sawOverload };
+  }
+
   throw {
     rawError: new Error("Hiçbir model çalıştırılamadı."),
-    attemptedModels,
+    attempts,
+    sawOverload,
   };
 }
 
-function classifyAiClientError(
+export function classifyAiClientError(
   caught: unknown,
   context: "receipt" | "rates",
-  fallbackModels: string[]
+  fallbackModel: string
 ): AiClientError {
   const wrapped =
     caught && typeof caught === "object" && "rawError" in caught
-      ? (caught as { rawError: unknown; attemptedModels?: string[] })
-      : { rawError: caught, attemptedModels: fallbackModels };
+      ? (caught as { rawError: unknown; attempts?: AiModelAttempt[]; sawOverload?: boolean })
+      : {
+          rawError: caught,
+          attempts: [
+            {
+              model: fallbackModel,
+              code: formatAttemptErrorCode(caught),
+            },
+          ],
+          sawOverload: false,
+        };
 
   const error = wrapped.rawError;
-  const attemptedModels =
-    wrapped.attemptedModels && wrapped.attemptedModels.length > 0
-      ? wrapped.attemptedModels
-      : fallbackModels;
-  const modelLabel = attemptedModels.join(" → ") || GEMINI_MODEL_FALLBACK_ORDER[0];
+  const attempts: AiModelAttempt[] =
+    wrapped.attempts && wrapped.attempts.length > 0
+      ? wrapped.attempts
+      : [{ model: fallbackModel, code: formatAttemptErrorCode(error) }];
+
+  const modelLabel =
+    attempts.map((a) => `${a.model} (${a.code})`).join(" → ") || GEMINI_MODEL_FALLBACK_ORDER[0];
 
   const appCheckStatus = getAppCheckStatus();
   const { code, status, message } = getErrorInfo(error);
@@ -240,6 +326,7 @@ function classifyAiClientError(
     code: resolvedCode,
     message: sanitizeTechnicalMessage(combinedRawMessage),
     model: modelLabel,
+    attempts,
   };
 
   console.error("[Cüzdanım AI Hatası]", technicalDetails);
@@ -249,6 +336,18 @@ function classifyAiClientError(
       context === "rates"
         ? "Güvenlik doğrulaması (App Check / reCAPTCHA) tamamlanamadığı için canlı fiyat çekilemedi. Reklam engelleyiciniz varsa bu site için kapatıp tekrar deneyebilir veya fiyatları manuel güncelleyebilirsiniz."
         : "Güvenlik doğrulaması (App Check / reCAPTCHA) tamamlanamadığı için fiş okunamadı. Reklam engelleyiciniz varsa bu site için kapatıp tekrar deneyebilir veya harcamayı manuel girebilirsiniz.",
+      technicalDetails
+    );
+  }
+
+  if (
+    isOverloadError(error) ||
+    (wrapped.sawOverload && isModelUnavailableError(error))
+  ) {
+    return new AiClientError(
+      context === "rates"
+        ? "Gemini şu an yoğun. Birkaç dakika sonra tekrar deneyin veya fiyatları manuel güncelleyebilirsiniz."
+        : "Gemini şu an yoğun. Birkaç dakika sonra tekrar deneyin veya harcamayı manuel girin.",
       technicalDetails
     );
   }
@@ -328,7 +427,7 @@ export async function analyzeReceiptImage(params: {
   ].join("\n");
 
   const ai = getFirebaseAI();
-  let lastAttemptedModels: string[] = [GEMINI_MODEL_FALLBACK_ORDER[0]];
+  let lastModelUsed: string = GEMINI_MODEL_FALLBACK_ORDER[0];
 
   const callModel = async (modelName: string) => {
     const model = getGenerativeModel(ai, {
@@ -340,23 +439,21 @@ export async function analyzeReceiptImage(params: {
         responseSchema: receiptResponseSchema,
       },
     });
-    return withRetry(() =>
-      model.generateContent([
-        {
-          type: "inlineData",
-          inlineData: {
-            mimeType: params.mimeType || "image/jpeg",
-            data: params.imageBase64,
-          },
+    return model.generateContent([
+      {
+        type: "inlineData",
+        inlineData: {
+          mimeType: params.mimeType || "image/jpeg",
+          data: params.imageBase64,
         },
-        prompt,
-      ])
-    );
+      },
+      prompt,
+    ]);
   };
 
   try {
-    const { result, attemptedModels } = await generateWithModelFallback(callModel);
-    lastAttemptedModels = attemptedModels;
+    const { result, modelUsed } = await generateWithModelFallback(callModel);
+    lastModelUsed = modelUsed;
 
     const rawText = result.response.text().trim();
     if (!rawText) {
@@ -400,7 +497,7 @@ export async function analyzeReceiptImage(params: {
         : [],
     };
   } catch (caught) {
-    throw classifyAiClientError(caught, "receipt", lastAttemptedModels);
+    throw classifyAiClientError(caught, "receipt", lastModelUsed);
   }
 }
 
@@ -434,19 +531,19 @@ export async function fetchLiveRates(currencies: string[]): Promise<FetchedRates
   ].join("\n");
 
   const ai = getFirebaseAI();
-  let lastAttemptedModels: string[] = [GEMINI_MODEL_FALLBACK_ORDER[0]];
+  let lastModelUsed: string = GEMINI_MODEL_FALLBACK_ORDER[0];
 
   const callRatesModel = async (modelName: string) => {
     const model = getGenerativeModel(ai, {
       model: modelName,
       tools: [{ googleSearch: {} }],
     });
-    return withRetry(() => model.generateContent(prompt), 1);
+    return model.generateContent(prompt);
   };
 
   try {
-    const { result, attemptedModels } = await generateWithModelFallback(callRatesModel);
-    lastAttemptedModels = attemptedModels;
+    const { result, modelUsed } = await generateWithModelFallback(callRatesModel);
+    lastModelUsed = modelUsed;
 
     const rawText = result.response.text();
     const parsed = extractJsonObject(rawText);
@@ -503,6 +600,6 @@ export async function fetchLiveRates(currencies: string[]): Promise<FetchedRates
 
     return payload;
   } catch (caught) {
-    throw classifyAiClientError(caught, "rates", lastAttemptedModels);
+    throw classifyAiClientError(caught, "rates", lastModelUsed);
   }
 }
