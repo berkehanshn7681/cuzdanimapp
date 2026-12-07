@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Banknote,
   Check,
@@ -105,13 +105,23 @@ export function SavingsTab({
   const [cashAmount, setCashAmount] = useState("");
 
   // Live rate fetching via Gemini Google Search grounding
+  const fetchingRatesRef = useRef(false);
   const [fetchingRates, setFetchingRates] = useState(false);
+  const [ratesCooldownSec, setRatesCooldownSec] = useState(0);
   const [ratesError, setRatesError] = useState<string | null>(null);
   const [ratesErrorDetails, setRatesErrorDetails] = useState<AiErrorTechnicalDetails | null>(null);
   const [showRatesTechDetails, setShowRatesTechDetails] = useState(false);
   const [fetchedProposal, setFetchedProposal] = useState<FetchedRatesResult | null>(null);
   const [draftGoldRates, setDraftGoldRates] = useState<Record<string, string>>({});
   const [draftFxRates, setDraftFxRates] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    if (ratesCooldownSec <= 0) return;
+    const timer = window.setInterval(() => {
+      setRatesCooldownSec((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [ratesCooldownSec]);
 
   const summary = useMemo(() => calculateSavingsSummary(savings), [savings]);
 
@@ -252,6 +262,8 @@ export function SavingsTab({
   };
 
   const handleFetchRates = async () => {
+    if (fetchingRatesRef.current || fetchingRates || ratesCooldownSec > 0) return;
+    fetchingRatesRef.current = true;
     setFetchingRates(true);
     setRatesError(null);
     setRatesErrorDetails(null);
@@ -262,6 +274,7 @@ export function SavingsTab({
       );
       const result = await fetchLiveRates(fxCodes);
       setFetchedProposal(result);
+      setRatesCooldownSec(0);
 
       const gDraft: Record<string, string> = {};
       for (const [k, v] of Object.entries(result.gold)) {
@@ -278,6 +291,9 @@ export function SavingsTab({
       if (err instanceof AiClientError) {
         setRatesError(err.message);
         setRatesErrorDetails(err.technicalDetails);
+        if (err.retryAfterSeconds && err.retryAfterSeconds > 0) {
+          setRatesCooldownSec(err.retryAfterSeconds);
+        }
       } else {
         const details: AiErrorTechnicalDetails = {
           code: "client/rates-error",
@@ -295,6 +311,7 @@ export function SavingsTab({
         setRatesErrorDetails(details);
       }
     } finally {
+      fetchingRatesRef.current = false;
       setFetchingRates(false);
     }
   };
@@ -335,15 +352,21 @@ export function SavingsTab({
             <button
               type="button"
               onClick={handleFetchRates}
-              disabled={fetchingRates}
-              className="min-h-[44px] px-4 rounded-xl bg-teal-600 hover:bg-teal-700 disabled:opacity-60 text-white text-sm font-semibold flex items-center justify-center gap-2 shadow-sm transition-colors shrink-0"
+              disabled={fetchingRates || ratesCooldownSec > 0}
+              className="min-h-[44px] px-4 rounded-xl bg-teal-600 hover:bg-teal-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-semibold flex items-center justify-center gap-2 shadow-sm transition-colors shrink-0"
             >
               {fetchingRates ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
               ) : (
                 <RefreshCw className="w-4 h-4" />
               )}
-              <span>{fetchingRates ? "Fiyatlar Çekiliyor..." : "Güncel fiyatları getir"}</span>
+              <span>
+                {fetchingRates
+                  ? "Fiyatlar Çekiliyor..."
+                  : ratesCooldownSec > 0
+                  ? `Tekrar Dene (${ratesCooldownSec} sn)`
+                  : "Güncel fiyatları getir"}
+              </span>
             </button>
           </div>
 
@@ -396,10 +419,11 @@ export function SavingsTab({
                           Denenen modeller:
                         </span>
                         {ratesErrorDetails.attempts && ratesErrorDetails.attempts.length > 0 ? (
-                          <ol className="mt-1 list-decimal list-inside space-y-0.5">
+                          <ol className="mt-1 list-decimal list-inside space-y-1">
                             {ratesErrorDetails.attempts.map((att, idx) => (
                               <li key={`${att.model}-${idx}`}>
-                                {att.model} — {att.code}
+                                <span className="font-semibold">{att.model}</span> — {att.code}
+                                {att.messageSummary ? `: ${att.messageSummary}` : ""}
                               </li>
                             ))}
                           </ol>

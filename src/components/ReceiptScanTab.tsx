@@ -1,4 +1,4 @@
-import { useState, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   Camera,
@@ -52,13 +52,24 @@ export function ReceiptScanTab({
 }: ReceiptScanTabProps) {
   const cameraInputRef = useRef<HTMLInputElement>(null);
   const galleryInputRef = useRef<HTMLInputElement>(null);
+  const scanInFlightRef = useRef(false);
 
   const [phase, setPhase] = useState<"idle" | "loading" | "confirm" | "error">("idle");
+  const [isScanning, setIsScanning] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string>("");
   const [errorDetails, setErrorDetails] = useState<AiErrorTechnicalDetails | null>(null);
+  const [retryCooldownSec, setRetryCooldownSec] = useState(0);
   const [showTechDetails, setShowTechDetails] = useState(false);
   const [showAppCheckTechDetails, setShowAppCheckTechDetails] = useState(false);
   const [thumbnail, setThumbnail] = useState<string>("");
+
+  useEffect(() => {
+    if (retryCooldownSec <= 0) return;
+    const timer = window.setInterval(() => {
+      setRetryCooldownSec((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [retryCooldownSec]);
 
   // Editable confirmation fields
   const [merchant, setMerchant] = useState("");
@@ -86,7 +97,9 @@ export function ReceiptScanTab({
   };
 
   const handleFileSelected = async (file?: File) => {
-    if (!file) return;
+    if (!file || scanInFlightRef.current || retryCooldownSec > 0) return;
+    scanInFlightRef.current = true;
+    setIsScanning(true);
     setPhase("loading");
     setErrorMsg("");
     setErrorDetails(null);
@@ -116,11 +129,15 @@ export function ReceiptScanTab({
       }));
       setItems(mappedItems);
       setSplitByCategory(false);
+      setRetryCooldownSec(0);
       setPhase("confirm");
     } catch (err) {
       if (err instanceof AiClientError) {
         setErrorMsg(err.message);
         setErrorDetails(err.technicalDetails);
+        if (err.retryAfterSeconds && err.retryAfterSeconds > 0) {
+          setRetryCooldownSec(err.retryAfterSeconds);
+        }
       } else {
         const errObj =
           err && typeof err === "object"
@@ -145,6 +162,9 @@ export function ReceiptScanTab({
         setErrorDetails(details);
       }
       setPhase("error");
+    } finally {
+      scanInFlightRef.current = false;
+      setIsScanning(false);
     }
   };
 
@@ -218,6 +238,7 @@ export function ReceiptScanTab({
         type="file"
         accept="image/*"
         capture="environment"
+        disabled={isScanning || retryCooldownSec > 0}
         className="hidden"
         aria-label="Kamera ile fiş çek"
         onChange={(e) => {
@@ -229,6 +250,7 @@ export function ReceiptScanTab({
         ref={galleryInputRef}
         type="file"
         accept="image/*"
+        disabled={isScanning || retryCooldownSec > 0}
         className="hidden"
         aria-label="Galeriden fiş fotoğrafı yükle"
         onChange={(e) => {
@@ -307,16 +329,26 @@ export function ReceiptScanTab({
           <div className="flex flex-col sm:flex-row items-center justify-center gap-3 max-w-md mx-auto">
             <button
               type="button"
-              onClick={() => cameraInputRef.current?.click()}
-              className="w-full sm:flex-1 min-h-[52px] px-5 rounded-2xl bg-teal-600 hover:bg-teal-700 text-white font-semibold flex items-center justify-center gap-2 shadow-sm transition-colors"
+              disabled={isScanning || retryCooldownSec > 0}
+              onClick={() => {
+                if (!isScanning && retryCooldownSec <= 0) {
+                  cameraInputRef.current?.click();
+                }
+              }}
+              className="w-full sm:flex-1 min-h-[52px] px-5 rounded-2xl bg-teal-600 hover:bg-teal-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-semibold flex items-center justify-center gap-2 shadow-sm transition-colors"
             >
               <Camera className="w-5 h-5" />
               <span>Kamera ile Çek</span>
             </button>
             <button
               type="button"
-              onClick={() => galleryInputRef.current?.click()}
-              className="w-full sm:flex-1 min-h-[52px] px-5 rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-900 dark:text-slate-100 font-semibold flex items-center justify-center gap-2 transition-colors"
+              disabled={isScanning || retryCooldownSec > 0}
+              onClick={() => {
+                if (!isScanning && retryCooldownSec <= 0) {
+                  galleryInputRef.current?.click();
+                }
+              }}
+              className="w-full sm:flex-1 min-h-[52px] px-5 rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed text-slate-900 dark:text-slate-100 font-semibold flex items-center justify-center gap-2 transition-colors"
             >
               <ImagePlus className="w-5 h-5" />
               <span>Galeriden Yükle</span>
@@ -395,10 +427,11 @@ export function ReceiptScanTab({
                       Denenen modeller:
                     </span>
                     {errorDetails.attempts && errorDetails.attempts.length > 0 ? (
-                      <ol className="mt-1 list-decimal list-inside space-y-0.5">
+                      <ol className="mt-1 list-decimal list-inside space-y-1">
                         {errorDetails.attempts.map((att, idx) => (
                           <li key={`${att.model}-${idx}`}>
-                            {att.model} — {att.code}
+                            <span className="font-semibold">{att.model}</span> — {att.code}
+                            {att.messageSummary ? `: ${att.messageSummary}` : ""}
                           </li>
                         ))}
                       </ol>
@@ -413,11 +446,16 @@ export function ReceiptScanTab({
           <div className="flex flex-col sm:flex-row items-center justify-center gap-3 max-w-md mx-auto">
             <button
               type="button"
+              disabled={retryCooldownSec > 0}
               onClick={resetScanner}
-              className="w-full sm:flex-1 min-h-[48px] px-4 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-semibold flex items-center justify-center gap-2"
+              className="w-full sm:flex-1 min-h-[48px] px-4 rounded-xl bg-teal-600 hover:bg-teal-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-semibold flex items-center justify-center gap-2 transition-colors"
             >
               <RotateCcw className="w-4 h-4" />
-              <span>Tekrar Dene</span>
+              <span>
+                {retryCooldownSec > 0
+                  ? `Tekrar Dene (${retryCooldownSec} sn)`
+                  : "Tekrar Dene"}
+              </span>
             </button>
             <button
               type="button"

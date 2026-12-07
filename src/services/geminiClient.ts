@@ -6,6 +6,7 @@ import type { FetchedRatesResult, ReceiptAnalysisResult } from "../types/finance
 export interface AiModelAttempt {
   model: string;
   code: string;
+  messageSummary: string;
 }
 
 export interface AiErrorTechnicalDetails {
@@ -17,11 +18,17 @@ export interface AiErrorTechnicalDetails {
 
 export class AiClientError extends Error {
   technicalDetails: AiErrorTechnicalDetails;
+  retryAfterSeconds?: number;
 
-  constructor(userMessage: string, technicalDetails: AiErrorTechnicalDetails) {
+  constructor(
+    userMessage: string,
+    technicalDetails: AiErrorTechnicalDetails,
+    retryAfterSeconds?: number
+  ) {
     super(userMessage);
     this.name = "AiClientError";
     this.technicalDetails = technicalDetails;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
@@ -140,6 +147,13 @@ function formatAttemptErrorCode(error: unknown): string {
   return "Bilinmeyen hata";
 }
 
+function summarizeAttemptMessage(error: unknown): string {
+  const { message } = getErrorInfo(error);
+  const clean = sanitizeTechnicalMessage(message).replace(/\s+/g, " ").trim();
+  if (!clean) return "Bilinmeyen hata";
+  return clean.length > 110 ? `${clean.slice(0, 107)}...` : clean;
+}
+
 function hasOverloadMarkers(error: unknown): boolean {
   const { code, status, message, reason } = getErrorInfo(error);
   const lower = `${code} ${message} ${reason ?? ""}`.toLowerCase();
@@ -157,7 +171,13 @@ function hasOverloadMarkers(error: unknown): boolean {
 function hasQuotaMarkers(error: unknown): boolean {
   const { code, message, reason } = getErrorInfo(error);
   const lower = `${code} ${message} ${reason ?? ""}`.toLowerCase();
-  return lower.includes("resource_exhausted") || lower.includes("quota");
+  return (
+    lower.includes("resource_exhausted") ||
+    lower.includes("quota") ||
+    lower.includes("free tier") ||
+    lower.includes("free_tier") ||
+    lower.includes("per minute")
+  );
 }
 
 export function isQuotaError(error: unknown): boolean {
@@ -225,6 +245,14 @@ const defaultSleep = (ms: number) =>
     setTimeout(resolve, ms);
   });
 
+export const QUOTA_COOLDOWN_SECONDS = 60;
+
+let aiRequestInFlight = false;
+
+export function isAiRequestInFlight(): boolean {
+  return aiRequestInFlight;
+}
+
 export async function generateWithModelFallback<T>(
   callModel: (modelName: string) => Promise<T>,
   options?: {
@@ -238,6 +266,7 @@ export async function generateWithModelFallback<T>(
   const sleep = options?.sleep ?? defaultSleep;
   const attempts: AiModelAttempt[] = [];
   let sawOverload = false;
+  let sawQuota = false;
 
   for (let i = 0; i < models.length; i++) {
     const modelName = models[i];
@@ -249,6 +278,10 @@ export async function generateWithModelFallback<T>(
         return { result, modelUsed: modelName, attempts };
       } catch (err) {
         modelError = err;
+        if (isQuotaError(err)) {
+          sawQuota = true;
+          break;
+        }
         if (isOverloadError(err)) {
           sawOverload = true;
           if (retryIdx < retryDelaysMs.length) {
@@ -263,20 +296,27 @@ export async function generateWithModelFallback<T>(
     attempts.push({
       model: modelName,
       code: formatAttemptErrorCode(modelError),
+      messageSummary: summarizeAttemptMessage(modelError),
     });
 
     const hasNext = i < models.length - 1;
-    if (hasNext && (isModelUnavailableError(modelError) || isOverloadError(modelError))) {
+    if (
+      hasNext &&
+      (isQuotaError(modelError) ||
+        isModelUnavailableError(modelError) ||
+        isOverloadError(modelError))
+    ) {
       continue;
     }
 
-    throw { rawError: modelError, attempts, sawOverload };
+    throw { rawError: modelError, attempts, sawOverload, sawQuota };
   }
 
   throw {
     rawError: new Error("Hiçbir model çalıştırılamadı."),
     attempts,
     sawOverload,
+    sawQuota,
   };
 }
 
@@ -285,25 +325,42 @@ export function classifyAiClientError(
   context: "receipt" | "rates",
   fallbackModel: string
 ): AiClientError {
+  if (caught instanceof AiClientError) {
+    return caught;
+  }
+
   const wrapped =
     caught && typeof caught === "object" && "rawError" in caught
-      ? (caught as { rawError: unknown; attempts?: AiModelAttempt[]; sawOverload?: boolean })
+      ? (caught as {
+          rawError: unknown;
+          attempts?: AiModelAttempt[];
+          sawOverload?: boolean;
+          sawQuota?: boolean;
+        })
       : {
           rawError: caught,
           attempts: [
             {
               model: fallbackModel,
               code: formatAttemptErrorCode(caught),
+              messageSummary: summarizeAttemptMessage(caught),
             },
           ],
           sawOverload: false,
+          sawQuota: false,
         };
 
   const error = wrapped.rawError;
   const attempts: AiModelAttempt[] =
     wrapped.attempts && wrapped.attempts.length > 0
       ? wrapped.attempts
-      : [{ model: fallbackModel, code: formatAttemptErrorCode(error) }];
+      : [
+          {
+            model: fallbackModel,
+            code: formatAttemptErrorCode(error),
+            messageSummary: summarizeAttemptMessage(error),
+          },
+        ];
 
   const modelLabel =
     attempts.map((a) => `${a.model} (${a.code})`).join(" → ") || GEMINI_MODEL_FALLBACK_ORDER[0];
@@ -340,23 +397,19 @@ export function classifyAiClientError(
     );
   }
 
-  if (
-    isOverloadError(error) ||
-    (wrapped.sawOverload && isModelUnavailableError(error))
-  ) {
+  if (isQuotaError(error) || (wrapped.sawQuota && isModelUnavailableError(error))) {
+    return new AiClientError(
+      "Dakikalık ücretsiz istek sınırı doldu. Yaklaşık 1 dakika bekleyip tekrar deneyin.",
+      technicalDetails,
+      QUOTA_COOLDOWN_SECONDS
+    );
+  }
+
+  if (isOverloadError(error) || (wrapped.sawOverload && isModelUnavailableError(error))) {
     return new AiClientError(
       context === "rates"
         ? "Gemini şu an yoğun. Birkaç dakika sonra tekrar deneyin veya fiyatları manuel güncelleyebilirsiniz."
         : "Gemini şu an yoğun. Birkaç dakika sonra tekrar deneyin veya harcamayı manuel girin.",
-      technicalDetails
-    );
-  }
-
-  if (isQuotaError(error)) {
-    return new AiClientError(
-      context === "rates"
-        ? "Güncel fiyat çekme ücretsiz kotası geçici olarak doldu. Kısa süre sonra tekrar deneyebilir veya fiyatları manuel güncelleyebilirsiniz."
-        : "Fiş okuma istek sınırı geçici olarak doldu. Kısa bir süre sonra tekrar deneyebilir veya harcamayı manuel girebilirsiniz.",
       technicalDetails
     );
   }
@@ -426,6 +479,18 @@ export async function analyzeReceiptImage(params: {
     "Görsel bir fiş değilse veya tamamen okunaksızsa readable: false ve totalAmount: 0 döndür.",
   ].join("\n");
 
+  if (aiRequestInFlight) {
+    throw new AiClientError(
+      "Şu anda devam eden başka bir yapay zeka isteği var. Lütfen tamamlanmasını bekleyin.",
+      {
+        code: "client/request-in-flight",
+        message: "Aynı anda yalnızca tek bir yapay zeka isteği çalıştırılabilir.",
+        model: GEMINI_MODEL_FALLBACK_ORDER[0],
+      }
+    );
+  }
+
+  aiRequestInFlight = true;
   const ai = getFirebaseAI();
   let lastModelUsed: string = GEMINI_MODEL_FALLBACK_ORDER[0];
 
@@ -498,6 +563,8 @@ export async function analyzeReceiptImage(params: {
     };
   } catch (caught) {
     throw classifyAiClientError(caught, "receipt", lastModelUsed);
+  } finally {
+    aiRequestInFlight = false;
   }
 }
 
@@ -530,6 +597,18 @@ export async function fetchLiveRates(currencies: string[]): Promise<FetchedRates
     "}",
   ].join("\n");
 
+  if (aiRequestInFlight) {
+    throw new AiClientError(
+      "Şu anda devam eden başka bir yapay zeka isteği var. Lütfen tamamlanmasını bekleyin.",
+      {
+        code: "client/request-in-flight",
+        message: "Aynı anda yalnızca tek bir yapay zeka isteği çalıştırılabilir.",
+        model: GEMINI_MODEL_FALLBACK_ORDER[0],
+      }
+    );
+  }
+
+  aiRequestInFlight = true;
   const ai = getFirebaseAI();
   let lastModelUsed: string = GEMINI_MODEL_FALLBACK_ORDER[0];
 
@@ -601,5 +680,7 @@ export async function fetchLiveRates(currencies: string[]): Promise<FetchedRates
     return payload;
   } catch (caught) {
     throw classifyAiClientError(caught, "rates", lastModelUsed);
+  } finally {
+    aiRequestInFlight = false;
   }
 }

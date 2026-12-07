@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { GEMINI_MODEL_FALLBACK_ORDER } from "../constants/aiModels";
 import {
   OVERLOAD_RETRY_DELAYS_MS,
+  QUOTA_COOLDOWN_SECONDS,
   classifyAiClientError,
   generateWithModelFallback,
   getErrorInfo,
@@ -19,6 +20,7 @@ test("GEMINI_MODEL_FALLBACK_ORDER enforces exact 3-model fallback chain", () => 
     "gemini-3.5-flash-lite",
   ]);
   assert.deepEqual(OVERLOAD_RETRY_DELAYS_MS, [1000, 3000]);
+  assert.equal(QUOTA_COOLDOWN_SECONDS, 60);
 });
 
 test("overload errors (429 GEMINI_DEVELOPER_OVERLOADED, 503 unavailable) are separated from quota errors", () => {
@@ -39,14 +41,23 @@ test("overload errors (429 GEMINI_DEVELOPER_OVERLOADED, 503 unavailable) are sep
   assert.equal(isOverloadError(unavailable503), true);
   assert.equal(isQuotaError(unavailable503), false);
 
-  const quota429 = {
+  const freeTierQuota429 = {
     code: "AI/fetch-error",
     status: 429,
-    message: "RESOURCE_EXHAUSTED: Quota exceeded for metric requests",
+    message:
+      '[429] "Quota exceeded for metric generate_content_free_tier_requests, limit: 5, Generate content requests per minute limit exceeded on Free Tier."',
   };
-  assert.equal(isQuotaError(quota429), true);
-  assert.equal(isOverloadError(quota429), false);
-  assert.equal(isModelUnavailableError(quota429), false);
+  assert.equal(isQuotaError(freeTierQuota429), true);
+  assert.equal(isOverloadError(freeTierQuota429), false);
+  assert.equal(isModelUnavailableError(freeTierQuota429), false);
+
+  const perMinuteFreeTierOnly = {
+    code: "AI/fetch-error",
+    status: 429,
+    message: "Requests per minute limit exceeded on Free Tier",
+  };
+  assert.equal(isQuotaError(perMinuteFreeTierOnly), true);
+  assert.equal(isOverloadError(perMinuteFreeTierOnly), false);
 });
 
 test("isModelUnavailableError matches missing/unsupported models but not quota, overload, or App Check errors", () => {
@@ -109,15 +120,16 @@ test("generateWithModelFallback retries 2x (1s, 3s) on overload and falls back a
       ),
     (err: unknown) => {
       const wrapped = err as {
-        attempts?: Array<{ model: string; code: string }>;
+        attempts?: Array<{ model: string; code: string; messageSummary: string }>;
         sawOverload?: boolean;
       };
       assert.equal(wrapped.sawOverload, true);
-      assert.deepEqual(wrapped.attempts, [
-        { model: "gemini-3.8-flash", code: "AI/fetch-error (429)" },
-        { model: "gemini-3.7-flash", code: "AI/fetch-error (429)" },
-        { model: "gemini-3.5-flash-lite", code: "AI/fetch-error (503)" },
-      ]);
+      assert.equal(wrapped.attempts?.length, 3);
+      assert.equal(wrapped.attempts?.[0].model, "gemini-3.8-flash");
+      assert.equal(wrapped.attempts?.[0].code, "AI/fetch-error (429)");
+      assert.ok(wrapped.attempts?.[0].messageSummary.includes("overloaded"));
+      assert.equal(wrapped.attempts?.[2].model, "gemini-3.5-flash-lite");
+      assert.equal(wrapped.attempts?.[2].code, "AI/fetch-error (503)");
       return true;
     }
   );
@@ -175,10 +187,11 @@ test("generateWithModelFallback skips retries on 404, retries overload on next m
   assert.equal(res.modelUsed, "gemini-3.7-flash");
   assert.deepEqual(calls, ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.7-flash"]);
   assert.deepEqual(sleeps, [1000]);
-  assert.deepEqual(res.attempts, [{ model: "gemini-3.8-flash", code: "AI/fetch-error (404)" }]);
+  assert.equal(res.attempts[0].model, "gemini-3.8-flash");
+  assert.equal(res.attempts[0].code, "AI/fetch-error (404)");
 });
 
-test("generateWithModelFallback stops immediately without retries on RESOURCE_EXHAUSTED quota error", async () => {
+test("generateWithModelFallback tries each model at most once on quota errors with zero sleeps and moves straight to next model", async () => {
   const calls: string[] = [];
   const sleeps: number[] = [];
 
@@ -190,7 +203,8 @@ test("generateWithModelFallback stops immediately without retries on RESOURCE_EX
           throw {
             code: "AI/fetch-error",
             status: 429,
-            message: "RESOURCE_EXHAUSTED: Quota exceeded",
+            message:
+              'Quota exceeded for metric generate_content_free_tier_requests, limit: 5, per minute limit exceeded on Free Tier.',
           };
         },
         {
@@ -201,18 +215,59 @@ test("generateWithModelFallback stops immediately without retries on RESOURCE_EX
       ),
     (err: unknown) => {
       const wrapped = err as {
-        attempts?: Array<{ model: string; code: string }>;
+        attempts?: Array<{ model: string; code: string; messageSummary: string }>;
+        sawQuota?: boolean;
         sawOverload?: boolean;
       };
+      assert.equal(wrapped.sawQuota, true);
       assert.equal(wrapped.sawOverload, false);
-      assert.deepEqual(wrapped.attempts, [
-        { model: "gemini-3.8-flash", code: "AI/fetch-error (429)" },
-      ]);
+      assert.deepEqual(
+        wrapped.attempts?.map((a) => ({ model: a.model, code: a.code })),
+        [
+          { model: "gemini-3.8-flash", code: "AI/fetch-error (429)" },
+          { model: "gemini-3.7-flash", code: "AI/fetch-error (429)" },
+          { model: "gemini-3.5-flash-lite", code: "AI/fetch-error (429)" },
+        ]
+      );
+      assert.ok(wrapped.attempts?.[0].messageSummary.includes("Quota exceeded"));
       return true;
     }
   );
 
-  assert.deepEqual(calls, ["gemini-3.8-flash"]);
+  assert.deepEqual(calls, [
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.5-flash-lite",
+  ]);
+  assert.deepEqual(sleeps, []);
+});
+
+test("generateWithModelFallback immediately falls back from quota 3.8 to 3.7 and succeeds", async () => {
+  const calls: string[] = [];
+  const sleeps: number[] = [];
+
+  const res = await generateWithModelFallback(
+    async (model) => {
+      calls.push(model);
+      if (model === "gemini-3.8-flash") {
+        throw {
+          code: "AI/fetch-error",
+          status: 429,
+          message: "RESOURCE_EXHAUSTED: Free Tier quota exceeded",
+        };
+      }
+      return "ok-fallback";
+    },
+    {
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    }
+  );
+
+  assert.equal(res.result, "ok-fallback");
+  assert.equal(res.modelUsed, "gemini-3.7-flash");
+  assert.deepEqual(calls, ["gemini-3.8-flash", "gemini-3.7-flash"]);
   assert.deepEqual(sleeps, []);
 });
 
@@ -237,7 +292,7 @@ test("getErrorInfo extracts code, customData httpStatus, and message", () => {
   assert.equal(info.message, "Not found");
 });
 
-test("classifyAiClientError shows exact overload message for 429 overload and quota message for RESOURCE_EXHAUSTED", () => {
+test("classifyAiClientError returns exact overload vs 60s quota messages and per-model attempt summaries", () => {
   const overloadErr = classifyAiClientError(
     {
       rawError: {
@@ -246,11 +301,12 @@ test("classifyAiClientError shows exact overload message for 429 overload and qu
         message: '[429] "Gemini Developer API is overloaded" (reason: GEMINI_DEVELOPER_OVERLOADED)',
       },
       attempts: [
-        { model: "gemini-3.8-flash", code: "AI/fetch-error (429)" },
-        { model: "gemini-3.7-flash", code: "AI/fetch-error (429)" },
-        { model: "gemini-3.5-flash-lite", code: "AI/fetch-error (429)" },
+        { model: "gemini-3.8-flash", code: "AI/fetch-error (429)", messageSummary: "overloaded" },
+        { model: "gemini-3.7-flash", code: "AI/fetch-error (429)", messageSummary: "overloaded" },
+        { model: "gemini-3.5-flash-lite", code: "AI/fetch-error (429)", messageSummary: "overloaded" },
       ],
       sawOverload: true,
+      sawQuota: false,
     },
     "receipt",
     "gemini-3.8-flash"
@@ -259,25 +315,35 @@ test("classifyAiClientError shows exact overload message for 429 overload and qu
     overloadErr.message,
     "Gemini şu an yoğun. Birkaç dakika sonra tekrar deneyin veya harcamayı manuel girin."
   );
+  assert.equal(overloadErr.retryAfterSeconds, undefined);
   assert.equal(overloadErr.technicalDetails.attempts?.length, 3);
-  assert.ok(overloadErr.technicalDetails.model.includes("gemini-3.8-flash (AI/fetch-error (429))"));
 
   const quotaErr = classifyAiClientError(
     {
       rawError: {
         code: "AI/fetch-error",
         status: 429,
-        message: "RESOURCE_EXHAUSTED: Quota exceeded",
+        message: "Quota exceeded for metric generate_content_free_tier_requests",
       },
-      attempts: [{ model: "gemini-3.8-flash", code: "AI/fetch-error (429)" }],
+      attempts: [
+        { model: "gemini-3.8-flash", code: "AI/fetch-error (429)", messageSummary: "Quota exceeded" },
+        { model: "gemini-3.7-flash", code: "AI/fetch-error (429)", messageSummary: "Quota exceeded" },
+        {
+          model: "gemini-3.5-flash-lite",
+          code: "AI/fetch-error (429)",
+          messageSummary: "Quota exceeded",
+        },
+      ],
       sawOverload: false,
+      sawQuota: true,
     },
     "receipt",
     "gemini-3.8-flash"
   );
-  assert.ok(quotaErr.message.includes("istek sınırı"));
   assert.equal(
-    quotaErr.message.includes("Gemini şu an yoğun"),
-    false
+    quotaErr.message,
+    "Dakikalık ücretsiz istek sınırı doldu. Yaklaşık 1 dakika bekleyip tekrar deneyin."
   );
+  assert.equal(quotaErr.retryAfterSeconds, 60);
+  assert.equal(quotaErr.technicalDetails.attempts?.length, 3);
 });
